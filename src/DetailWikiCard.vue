@@ -1,9 +1,12 @@
 <template>
   <ExtensionLayout tab-id="wiki" content-class="detail-wiki-card">
     <template #toolbar-start>
-      <p class="text-sm text-rm-muted m-0">
-        Knowledge base: URLs, passwords, notes, receipts, and billing.
-      </p>
+      <div class="flex items-center gap-2">
+        <p class="text-sm text-rm-muted m-0">
+          Knowledge base: URLs, passwords, notes, receipts, and billing. Shared with team when signed in.
+        </p>
+        <span v-if="usingShared" class="text-xs text-rm-muted">Team-shared</span>
+      </div>
     </template>
     <template #toolbar-end>
       <div class="flex items-center gap-2">
@@ -228,6 +231,7 @@ const pageTypeOptions = PAGE_TYPES;
 const filterTypeOptions = [{ label: 'All types', value: '' }, ...PAGE_TYPES];
 
 const pages = ref([]);
+const usingShared = ref(false);
 const pageModalVisible = ref(false);
 const editingPage = ref(null);
 const expandedId = ref(null);
@@ -288,23 +292,78 @@ function preview(text, max = 80) {
   return one.length <= max ? one : one.slice(0, max) + '…';
 }
 
-async function load() {
-  if (!api.getPreference) return;
+async function isSignedIn() {
+  try {
+    const s = await api.getLicenseStatus?.();
+    return !!s?.hasLicense;
+  } catch { return false; }
+}
+
+async function loadFromShared() {
+  const path = projectPath.value;
+  if (!path || !api.getSharedWikiPages) return null;
+  try {
+    const res = await api.getSharedWikiPages(path);
+    const list = res?.pages;
+    return Array.isArray(list) ? list : null;
+  } catch { return null; }
+}
+
+async function loadFromPrefs() {
   try {
     const key = getPrefKey();
-    const raw = await api.getPreference(key);
+    const raw = await api.getPreference?.(key);
     const data = raw && typeof raw === 'string' ? JSON.parse(raw) : raw;
-    pages.value = Array.isArray(data?.pages) ? data.pages : [];
+    return Array.isArray(data?.pages) ? data.pages : [];
   } catch (_) {
-    pages.value = [];
+    return [];
   }
 }
 
-async function save() {
+async function load() {
+  const signedIn = await isSignedIn();
+  if (signedIn && api.getSharedWikiPages) {
+    const shared = await loadFromShared();
+    if (shared != null) {
+      pages.value = shared;
+      usingShared.value = true;
+      return;
+    }
+  }
+  pages.value = await loadFromPrefs();
+  usingShared.value = false;
+}
+
+function pageToPayload(p) {
+  const tags = Array.isArray(p.tags) ? p.tags : (p.tags ? String(p.tags).split(',').map((t) => t.trim()).filter(Boolean) : []);
+  const payload = {
+    title: p.title || '',
+    type: p.type || 'general',
+    url: p.url || undefined,
+    password: p.password || undefined,
+    content: p.content || undefined,
+    tags: tags.length ? tags : undefined,
+  };
+  if (payload.type === 'receipt' || payload.type === 'billing') {
+    if (p.amount != null) payload.amount = Number(p.amount) || p.amount;
+    if (p.currency) payload.currency = p.currency;
+    if (p.date) payload.date = p.date;
+    if (p.vendor) payload.vendor = p.vendor;
+    if (p.reference) payload.reference = p.reference;
+  }
+  return payload;
+}
+
+async function saveToPrefs() {
   if (!api.setPreference) return;
   try {
     await api.setPreference(getPrefKey(), JSON.stringify({ pages: pages.value }));
   } catch (_) {}
+}
+
+async function save() {
+  if (usingShared.value) return;
+  await saveToPrefs();
 }
 
 function openUrl(url) {
@@ -356,7 +415,7 @@ function openEditPage(p) {
   pageModalVisible.value = true;
 }
 
-function savePage() {
+async function savePage() {
   const title = form.value.title?.trim();
   if (!title) return;
   const tags = form.value.tagsStr
@@ -382,30 +441,51 @@ function savePage() {
     if (form.value.vendor?.trim()) payload.vendor = form.value.vendor.trim();
     if (form.value.reference?.trim()) payload.reference = form.value.reference.trim();
   }
-  if (editingPage.value) {
-    const idx = pages.value.findIndex((x) => x.id === editingPage.value.id);
-    if (idx !== -1) {
-      pages.value = pages.value.map((page, i) => (i === idx ? { ...page, ...payload } : page));
+  const path = projectPath.value;
+  if (usingShared.value && api.createSharedWikiPage && api.updateSharedWikiPage) {
+    if (editingPage.value && editingPage.value.id != null) {
+      const res = await api.updateSharedWikiPage(editingPage.value.id, payload, path);
+      if (res?.ok) {
+        const idx = pages.value.findIndex((x) => x.id === editingPage.value.id);
+        if (idx !== -1) pages.value = pages.value.map((page, i) => (i === idx ? { ...page, ...payload } : page));
+      }
+    } else {
+      const res = await api.createSharedWikiPage(payload, path);
+      if (res?.ok && res?.page) {
+        pages.value = [...pages.value, { ...res.page }];
+      }
     }
   } else {
-    pages.value = [
-      ...pages.value,
-      {
-        id: `wiki-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
-        ...payload,
-        createdAt: new Date().toISOString(),
-      },
-    ];
+    if (editingPage.value) {
+      const idx = pages.value.findIndex((x) => x.id === editingPage.value.id);
+      if (idx !== -1) {
+        pages.value = pages.value.map((page, i) => (i === idx ? { ...page, ...payload } : page));
+      }
+    } else {
+      pages.value = [
+        ...pages.value,
+        {
+          id: `wiki-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
+          ...payload,
+          createdAt: new Date().toISOString(),
+        },
+      ];
+    }
+    await save();
   }
-  save();
   pageModalVisible.value = false;
   editingPage.value = null;
 }
 
-function confirmDelete(p) {
+async function confirmDelete(p) {
   if (typeof window !== 'undefined' && window.confirm && !window.confirm(`Delete "${p.title || 'Untitled'}"?`)) return;
-  pages.value = pages.value.filter((x) => x.id !== p.id);
-  save();
+  if (usingShared.value && api.deleteSharedWikiPage && p.id != null) {
+    const res = await api.deleteSharedWikiPage(p.id);
+    if (res?.ok) pages.value = pages.value.filter((x) => x.id !== p.id);
+  } else {
+    pages.value = pages.value.filter((x) => x.id !== p.id);
+    await save();
+  }
 }
 
 watch(projectPath, load, { immediate: true });

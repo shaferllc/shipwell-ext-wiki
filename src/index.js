@@ -1,3 +1,6 @@
+/**
+ * Wiki extension. Uses window.PrimeVue (button, panel, dialog, inputtext, select, textarea).
+ */
 import DetailWikiCard from './DetailWikiCard.vue';
 
 const WIKI_ICON =
